@@ -13,6 +13,18 @@ Run:
 
 import os
 import sys
+
+# Enable ANSI escape sequences on Windows
+if sys.platform == "win32":
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    h_stdout = kernel32.GetStdHandle(-11)
+    mode = ctypes.c_ulong()
+    if kernel32.GetConsoleMode(h_stdout, ctypes.byref(mode)):
+        kernel32.SetConsoleMode(h_stdout, mode.value | 0x0004)
+    else:
+        os.system('')
+
 import queue
 import numpy as np
 import torch
@@ -34,9 +46,20 @@ MODEL_PATH       = r"E:\nemo_cache\nemotron-3.5-asr-streaming-0.6b.nemo"
 LANGUAGE         = "en-US"
 ATT_CONTEXT_SIZE = [56, 13]          # [56,0]=fastest  [56,13]=most accurate
 AUDIO_FILE       = r"E:\Nemo asr\audios\1.wav"
-MIC_CHUNK_SECONDS = 0.56          # 2s chunks (matches Mode 1 stride) — CPU needs more audio per step
 SAMPLE_RATE      = 16000            # rate the model expects
 DEVICE           = "cuda" if torch.cuda.is_available() else "cpu"
+# Native model chunk config — Nemotron 3.5 was trained with 1120ms chunks
+# DO NOT CHANGE: smaller chunks cause RNNT decoder stalls at boundaries
+CHUNK_MS = 1120            # Native encoder chunk = 112 frames * 10ms
+MIC_CHUNK_SECONDS = 1.12   # Hop size = full chunk (no overlap in hop)
+CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_MS / 1000)      # 17920 samples
+HOP_SAMPLES = int(SAMPLE_RATE * MIC_CHUNK_SECONDS)      # 17920 samples
+
+# For the buffer-based approach, we accumulate mic audio until we have
+# a full CHUNK_SAMPLES, then feed it to the model.
+# (initialized locally in transcribe_microphone)
+
+
 
 # Auto-stop after this many seconds of silence (Mode 2)
 # Must be significantly larger than MIC_CHUNK_SECONDS to prevent early cutoff
@@ -48,7 +71,40 @@ SAVE_AUDIO_PATH  = r"E:\Nemo asr\audios\recorded_session.wav"
 # PyTorch 2.6+ needs this to load .nemo checkpoints
 os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
+class StableEmissionBuffer:
+    def __init__(self, stability_count=2):
+        self.history = []
+        self.emitted_text = ""
+        self.stability_count = stability_count
 
+    def _longest_common_prefix(self, strings):
+        if not strings:
+            return ""
+        prefix = strings[0]
+        for s in strings[1:]:
+            i = 0
+            while i < len(prefix) and i < len(s) and prefix[i] == s[i]:
+                i += 1
+            prefix = prefix[:i]
+        return prefix
+
+    def update(self, raw_hypothesis: str) -> str:
+        if not raw_hypothesis:
+            return ""
+        self.history.append(raw_hypothesis)
+        stable_prefix = self._longest_common_prefix(
+            self.history[-self.stability_count:]
+        )
+        if len(stable_prefix) > len(self.emitted_text):
+            new_text = stable_prefix[len(self.emitted_text):]
+            self.emitted_text = stable_prefix
+            return new_text
+        return ""
+
+    def force_flush(self, final_hypothesis: str) -> str:
+        remaining = final_hypothesis[len(self.emitted_text):]
+        self.emitted_text = final_hypothesis
+        return remaining
 # ══════════════════════════════════════════════════════════════════════════════
 # MODEL LOADING
 # ══════════════════════════════════════════════════════════════════════════════
@@ -223,6 +279,19 @@ def transcribe_microphone(model):
     cfg = model.encoder.streaming_cfg
     ch, t, ch_len = model.encoder.get_initial_cache_state(batch_size=1)
     hyps = None
+    pre_encode_size = model.encoder.streaming_cfg.pre_encode_cache_size[1]
+    cache_pre_encode = torch.zeros(
+        (1, model.cfg.preprocessor.features, pre_encode_size), device=DEVICE
+    )
+    
+    # Utterance segmenting to keep self-attention cache small and prevent OOM
+    accumulated_transcript = ""
+    silence_for_reset_since = None
+    UTTERANCE_SILENCE_THRESHOLD = 1.5  # seconds of silence before resetting cache
+    
+    # Stable emission buffer for flicker-free real-time text
+    stable_buffer = StableEmissionBuffer(stability_count=2)
+
 
     # Buffer to accumulate audio before first decode (helps CPU warm-up)
     WARMUP_CHUNKS = 2   # collect 2 chunks (~3s) before first inference
@@ -239,6 +308,7 @@ def transcribe_microphone(model):
 
     # Audio recording buffer (stores all captured audio for saving)
     recorded_chunks = []
+    _audio_accumulator = []
 
     # Silence tracking for auto-stop
     silence_since   = None   # timestamp when silence started
@@ -275,6 +345,9 @@ def transcribe_microphone(model):
         text = re.sub(r"<[a-z]{2}-[A-Z]{2}>", "", text)   # remove <en-US> tags only
         return text.strip()
 
+    bar = "░" * 30
+    mic_label = "🔇 silence "
+
     try:
         while stream.is_active():
             try:
@@ -288,29 +361,61 @@ def transcribe_microphone(model):
                         break
                 continue
 
-            # Raw bytes → float32 numpy
+                        # Raw bytes → float32 numpy
             audio_np = np.frombuffer(raw, dtype=np.float32).copy()
-            recorded_chunks.append(audio_np.copy())  # save for file export
-
-            # ── Volume meter ──
-            rms       = float(np.sqrt(np.mean(audio_np ** 2)))
-            BAR_WIDTH = 30
-            filled    = int(min(rms * 200, BAR_WIDTH))
-            bar       = "█" * filled + "░" * (BAR_WIDTH - filled)
+            
+            # ── Accumulate audio until we have a full chunk ──
+            _audio_accumulator.extend(audio_np.tolist())
+            
+            # Not enough audio yet? Just update the volume bar and continue
+            if len(_audio_accumulator) < CHUNK_SAMPLES:
+                # (volume meter update code stays here)
+                rms = float(np.sqrt(np.mean(audio_np ** 2)))
+                BAR_WIDTH = 30
+                filled = int(min(rms * 200, BAR_WIDTH))
+                bar = "█" * filled + "░" * (BAR_WIDTH - filled)
+                redraw(bar, mic_label, transcript)
+                continue
+            
+            # We have enough audio — extract exactly one chunk
+            chunk_audio = np.array(_audio_accumulator[:CHUNK_SAMPLES], dtype=np.float32)
+            _audio_accumulator = _audio_accumulator[HOP_SAMPLES:]  # retain overlap if any
+            
+            # Resample if needed (using accumulated chunk_audio, not raw audio_np)
+            if ACTUAL_RATE != SAMPLE_RATE:
+                from scipy.signal import resample
+                target_len = int(len(chunk_audio) * SAMPLE_RATE / ACTUAL_RATE)
+                chunk_audio = resample(chunk_audio, target_len).astype(np.float32)
+            
+            # Normalize audio gain
+            rms = float(np.sqrt(np.mean(chunk_audio ** 2)))
+            if rms > 0.001:
+                chunk_audio = chunk_audio * (0.05 / rms)
+            
+            # Feed to model
+            audio_tensor = torch.tensor(chunk_audio, dtype=torch.float32).unsqueeze(0).to(DEVICE)
+            audio_len = torch.tensor([audio_tensor.shape[1]], dtype=torch.long).to(DEVICE)
+            recorded_chunks.append(chunk_audio.copy())
+            
 
             is_speech = rms >= 0.008
             if is_speech:
                 mic_label    = "🎤 speaking"
                 silence_since = None
                 speech_started = True
+                silence_for_reset_since = None
             elif rms >= 0.001:
                 mic_label = "🎙️  quiet  "
                 if silence_since is None and speech_started:
                     silence_since = time.time()
+                if silence_for_reset_since is None and speech_started:
+                    silence_for_reset_since = time.time()
             else:
                 mic_label = "🔇 silence "
                 if silence_since is None and speech_started:
                     silence_since = time.time()
+                if silence_for_reset_since is None and speech_started:
+                    silence_for_reset_since = time.time()
 
             # Silence countdown suffix
             if silence_since and speech_started:
@@ -346,6 +451,10 @@ def transcribe_microphone(model):
                 wl = torch.tensor([wt.shape[1]], dtype=torch.long).to(DEVICE)
                 with torch.no_grad():
                     wp, wpl = model.preprocessor(input_signal=wt, length=wl)
+                if pre_encode_size > 0:
+                    wp = torch.cat([cache_pre_encode, wp], dim=-1)
+                    wpl = wpl + pre_encode_size
+                    cache_pre_encode = wp[:, :, -pre_encode_size:].clone()
                 t0 = time.perf_counter()
                 _, _, ch, t, ch_len, hyps = model.conformer_stream_step(
                     processed_signal=wp,
@@ -365,25 +474,16 @@ def transcribe_microphone(model):
                 process_ram_samples.append(proc.memory_info().rss / 1e6)
                 continue
 
-            # Resample to 16kHz if needed
-            if ACTUAL_RATE != SAMPLE_RATE:
-                from scipy.signal import resample
-                target_len = int(len(audio_np) * SAMPLE_RATE / ACTUAL_RATE)
-                audio_np   = resample(audio_np, target_len).astype(np.float32)
-
-            # Normalize audio gain for better ASR model response
-            rms = float(np.sqrt(np.mean(audio_np ** 2)))
-            if rms > 0.001:
-                audio_np = audio_np * (0.05 / rms)
-
-            audio_tensor = torch.tensor(audio_np, dtype=torch.float32).unsqueeze(0).to(DEVICE)
-            audio_len    = torch.tensor([audio_tensor.shape[1]], dtype=torch.long).to(DEVICE)
-
             with torch.no_grad():
                 processed, processed_len = model.preprocessor(
                     input_signal=audio_tensor,
                     length=audio_len,
                 )
+            if pre_encode_size > 0:
+                processed = torch.cat([cache_pre_encode, processed], dim=-1)
+                processed_len = processed_len + pre_encode_size
+                cache_pre_encode = processed[:, :, -pre_encode_size:].clone().detach()
+
             t0 = time.perf_counter()
             _, _, ch, t, ch_len, hyps = model.conformer_stream_step(
                 processed_signal=processed,
@@ -399,10 +499,68 @@ def transcribe_microphone(model):
             inference_times.append(time.perf_counter() - t0)
 
             raw_text = clean_text(hyps[0].text) if (hyps and hyps[0].text) else ""
+            current_utterance = ""
             if raw_text:
-                transcript = raw_text
+                stable_buffer.update(raw_text)
+                current_utterance = stable_buffer.emitted_text
 
+            transcript = (accumulated_transcript + " " + current_utterance).strip()
             redraw(bar, mic_label + suf, transcript)
+
+            # ── UTTERANCE RESET: Finalize segment and clear attention cache if user paused ──
+            if silence_for_reset_since and (time.time() - silence_for_reset_since >= UTTERANCE_SILENCE_THRESHOLD) and current_utterance:
+                # ── Finalize the current utterance ──
+                pad_ms = 320
+                silence_np = np.zeros(int(SAMPLE_RATE * pad_ms / 1000), dtype=np.float32)
+                silence_t  = torch.tensor(silence_np, dtype=torch.float32).unsqueeze(0).to(DEVICE)
+                silence_l  = torch.tensor([silence_t.shape[1]], dtype=torch.long).to(DEVICE)
+
+                with torch.no_grad():
+                    sil_processed, sil_len = model.preprocessor(input_signal=silence_t, length=silence_l)
+                    if pre_encode_size > 0:
+                        sil_processed = torch.cat([cache_pre_encode, sil_processed], dim=-1)
+                        sil_len = sil_len + pre_encode_size
+                                        # Determine if we should keep all outputs:
+                    # keep_all_outputs=True prevents dropping trailing frames that have
+                    # insufficient right-context. We use False during normal streaming
+                    # (to maintain causality) but force True when we detect silence
+                    # (indicating potential end of utterance) so boundary words aren't lost.
+                    should_keep_all = (
+                        silence_for_reset_since is not None  # we're in silence → likely end of utterance
+                        or not is_speech                       # current chunk is non-speech
+                    )
+                    
+                    _, _, ch, t, ch_len, hyps = model.conformer_stream_step(
+                        processed_signal=processed,
+                        processed_signal_length=processed_len,
+                        cache_last_channel=ch,
+                        cache_last_time=t,
+                        cache_last_channel_len=ch_len,
+                        previous_hypotheses=hyps,
+                        drop_extra_pre_encoded=cfg.drop_extra_pre_encoded,
+                        keep_all_outputs=should_keep_all,   # True at boundaries, False during speech
+                        return_transcription=True,
+                    )
+                
+                finalized_raw = clean_text(hyps[0].text) if (hyps and hyps[0].text) else raw_text
+                stable_buffer.force_flush(finalized_raw)
+                if stable_buffer.emitted_text:
+                    accumulated_transcript = (accumulated_transcript + " " + stable_buffer.emitted_text).strip()
+                
+                # ── Reset model cache for next utterance ──
+                ch, t, ch_len = model.encoder.get_initial_cache_state(batch_size=1)
+                hyps = None
+                cache_pre_encode.zero_()
+                
+                # Reset stable buffer state for the next utterance
+                stable_buffer.history.clear()
+                stable_buffer.emitted_text = ""
+                
+                current_utterance = ""
+                silence_for_reset_since = None
+                
+                transcript = accumulated_transcript
+                redraw(bar, mic_label + suf, transcript)
             process_cpu_samples.append(proc.cpu_percent(None))
             process_ram_samples.append(proc.memory_info().rss / 1e6)
 
@@ -412,13 +570,16 @@ def transcribe_microphone(model):
     finally:
         session_end = time.time()
         # ── FINALIZATION: pad + final decode to recover boundary words ──
-        pad_ms = 320
+        pad_ms = 1500
         silence_np = np.zeros(int(SAMPLE_RATE * pad_ms / 1000), dtype=np.float32)
         silence_t  = torch.tensor(silence_np, dtype=torch.float32).unsqueeze(0).to(DEVICE)
         silence_l  = torch.tensor([silence_t.shape[1]], dtype=torch.long).to(DEVICE)
 
         with torch.no_grad():
             sil_processed, sil_len = model.preprocessor(input_signal=silence_t, length=silence_l)
+            if pre_encode_size > 0:
+                sil_processed = torch.cat([cache_pre_encode, sil_processed], dim=-1)
+                sil_len = sil_len + pre_encode_size
             _, _, ch, t, ch_len, hyps = model.conformer_stream_step(
                 processed_signal=sil_processed,
                 processed_signal_length=sil_len,
@@ -430,9 +591,11 @@ def transcribe_microphone(model):
                 keep_all_outputs=True,   # ← THE KEY FIX
                 return_transcription=True,
             )
+        cache_pre_encode.zero_()
 
-        final = clean_text(hyps[0].text) if (hyps and hyps[0].text) else transcript
-
+        final_raw = clean_text(hyps[0].text) if (hyps and hyps[0].text) else ""
+        stable_buffer.force_flush(final_raw)  # flush remaining held-back words
+        final = (accumulated_transcript + " " + stable_buffer.emitted_text).strip()
         # ── Build structured report ──
         proc = psutil.Process()
         mem  = psutil.virtual_memory()
